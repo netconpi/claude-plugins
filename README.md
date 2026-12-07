@@ -68,3 +68,27 @@ Env: `CODEX_IMAGE_MODEL` (default `gpt-6.1-sol`), `CODEX_IMAGE_EFFORT` (default 
 claude plugin marketplace update ntcad-plugins
 claude plugin install codex-imagegen@ntcad-plugins
 ```
+
+## opencode-delegation
+
+The orchestrator hands subtasks to OpenCode, which runs them on a cheap model (default `opencode-go/deepseek-v4.1-flash`, DeepSeek V4.1 Flash 1017 on the OpenCode Go subscription), and reads back only the final answer.
+
+- Direct mode: Claude starts a run with `opencode-task start`, waits in the background, reads the final answer and verifies it. No Claude subagent.
+- Judged mode: an `opencode-worker` subagent (Sonnet) writes the brief, runs OpenCode, checks the acceptance criteria and continues the same OpenCode session with concrete gaps (up to 3 follow-up rounds). It returns `DONE` / `PARTIAL` / `FAILED` with evidence.
+
+- `agents/opencode-worker.md`: the judge (subagent type `opencode-delegation:opencode-worker`)
+- `skills/opencode-delegation/SKILL.md`: what to delegate, direct and judged mode
+- `scripts/opencode-task`: background wrapper around `opencode run --format json` (`start` / `wait` / `result` / `resume` / `status` / `log` / `list` / `stop`); runs live in `~/.cache/opencode-task/`
+
+Requirements on each machine: `opencode` (v2) with a logged-in provider, and `python3`. Works with macOS stock bash 3.2 and without setsid.
+OpenCode has no OS sandbox: the `build` agent can run any command, so briefs carry the boundaries and `--agent plan` is used for read-only work.
+Env: `OPENCODE_TASK_MODEL`, `OPENCODE_TASK_VARIANT` (default `high`), `OPENCODE_TASK_ARCHIVED=1` to keep runs out of OpenCode's session list.
+
+### Install
+
+```sh
+claude plugin marketplace update ntcad-plugins
+claude plugin install opencode-delegation@ntcad-plugins
+```
+
+Claude.ai and Cowork can't run this: their sandbox has no local `opencode` CLI.

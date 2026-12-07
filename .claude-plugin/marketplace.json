@@ -21,6 +21,12 @@
       "description": "Generate and edit images through the Codex CLI's built-in image tool (gpt-image-2). Claude calls it directly, looks at the result and iterates.",
       "source": "./plugins/codex-imagegen",
       "category": "productivity"
+    },
+    {
+      "name": "opencode-delegation",
+      "description": "Hand subtasks to OpenCode (DeepSeek V4.1 Flash on OpenCode Go by default) and read back only the result, directly or through a Claude judge subagent.",
+      "source": "./plugins/opencode-delegation",
+      "category": "development"
     }
   ]
 }

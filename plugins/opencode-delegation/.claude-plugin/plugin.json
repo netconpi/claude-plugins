@@ -1,0 +1,7 @@
+{
+  "name": "opencode-delegation",
+  "version": "0.1.0",
+  "description": "Hand subtasks to OpenCode (DeepSeek V4.1 Flash on OpenCode Go by default) and read back only the result. Direct mode for one-shot runs; an opencode-worker judge subagent for multi-round work against acceptance criteria.",
+  "author": { "name": "ntcad" },
+  "keywords": ["opencode", "deepseek", "delegation", "subagents", "orchestration"]
+}

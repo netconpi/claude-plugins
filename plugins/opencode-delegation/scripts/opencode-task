@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# opencode-task: run OpenCode (`opencode run`) jobs in the background so Claude can
+# hand work to a cheaper model, wait in chunks shorter than its tool timeout, read
+# only the final answer, and continue the same OpenCode session with follow-ups.
+#
+#   opencode-task start  --cd DIR [--agent build|plan] [--model M] [--variant V] [--name NAME]  < brief.md
+#                                                              -> prints RUN id
+#   opencode-task wait   RUN [--timeout SECONDS]               -> blocks, prints status + final answer
+#   opencode-task result RUN                                   -> final answer of the current round only
+#   opencode-task resume RUN                    < followup.md  -> next round, same OpenCode session
+#   opencode-task status RUN
+#   opencode-task log    RUN [N]        # last N steps (tool calls / text) of the current round
+#   opencode-task list                  # recent runs and their state
+#   opencode-task stop   RUN
+#
+# Defaults (override via env or flags):
+#   OPENCODE_TASK_MODEL     provider/model       (default: opencode-go/deepseek-v4.1-flash)
+#   OPENCODE_TASK_VARIANT   reasoning variant    (default: high; "" = model default)
+#   OPENCODE_TASK_ARCHIVED  1 = hide sessions from OpenCode's session list (default: 0)
+#   OPENCODE_TASK_HOME      run directory root   (default: ~/.cache/opencode-task)
+#
+# Portable to macOS: runs on the stock bash 3.2, without setsid and without timeout.
+set -euo pipefail
+
+MODEL="${OPENCODE_TASK_MODEL:-opencode-go/deepseek-v4.1-flash}"
+VARIANT="${OPENCODE_TASK_VARIANT-high}"
+ARCHIVED="${OPENCODE_TASK_ARCHIVED:-0}"
+HOME_DIR="${OPENCODE_TASK_HOME:-$HOME/.cache/opencode-task}"
+
+die() { echo "opencode-task: $*" >&2; exit 2; }
+need_run() { [ -n "${1:-}" ] && [ -d "$HOME_DIR/$1" ] || die "unknown run '${1:-}'"; }
+round_dir() { echo "$HOME_DIR/$1/round-$(cat "$HOME_DIR/$1/round")"; }
+
+command -v opencode >/dev/null 2>&1 || [ -x "$HOME/.opencode/bin/opencode" ] || die "opencode not found"
+OPENCODE="$(command -v opencode 2>/dev/null || echo "$HOME/.opencode/bin/opencode")"
+
+session_id() {
+  local f="$HOME_DIR/$1/session"
+  if [ ! -s "$f" ]; then
+    local ev="$HOME_DIR/$1/round-1/events.jsonl"
+    [ -f "$ev" ] && sed -n 's/.*"sessionID":"\([^"]*\)".*/\1/p' "$ev" | head -1 > "$f"
+  fi
+  cat "$f" 2>/dev/null || true
+}
+
+# Parse a round's events.jsonl. Modes: final | errors | usage | log N
+parse() {
+  python3 -I - "$@" <<'PY'
+import json, sys
+mode, path = sys.argv[1], sys.argv[2]
+ev = []
+try:
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev.append(json.loads(line))
+            except ValueError:
+                pass
+except FileNotFoundError:
+    pass
+
+def part(e):
+    return e.get("part") or {}
+
+if mode == "final":
+    # The answer is the first finished ("stop") message after the last tool call.
+    # OpenCode plugins sometimes nudge one more short message after it; skip those.
+    last_tool = max((i for i, e in enumerate(ev) if e.get("type") == "tool_use"), default=-1)
+    tail = ev[last_tool + 1:]
+    texts, order, stop_msg = {}, [], None
+    for e in tail:
+        p = part(e)
+        mid = p.get("messageID")
+        if e.get("type") == "text" and p.get("text"):
+            if mid not in texts:
+                texts[mid] = []
+                order.append(mid)
+            texts[mid].append(p["text"])
+        if e.get("type") == "step_finish" and p.get("reason") == "stop" and stop_msg is None and mid in texts:
+            stop_msg = mid
+    mid = stop_msg or (order[0] if order else None)
+    if mid is None:
+        alltext = [part(e).get("text") for e in ev if e.get("type") == "text" and part(e).get("text")]
+        print(alltext[-1] if alltext else "")
+    else:
+        print("\n".join(texts[mid]).strip())
+
+elif mode == "errors":
+    for e in ev:
+        if e.get("type") == "error":
+            err = e.get("error") or {}
+            print(f"{err.get('type', 'error')}: {err.get('message', json.dumps(err))[:500]}")
+        p = part(e)
+        st = p.get("state") or {}
+        if e.get("type") == "tool_use" and st.get("status") == "error":
+            print(f"tool {p.get('tool')} failed: {str(st.get('error'))[:200]}")
+
+elif mode == "usage":
+    tok = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0}
+    tools = steps = 0
+    cost = 0.0
+    for e in ev:
+        p = part(e)
+        if e.get("type") == "tool_use":
+            tools += 1
+        if e.get("type") == "step_finish":
+            steps += 1
+            t = p.get("tokens") or {}
+            tok["input"] += t.get("input", 0)
+            tok["output"] += t.get("output", 0)
+            tok["reasoning"] += t.get("reasoning", 0)
+            tok["cache_read"] += (t.get("cache") or {}).get("read", 0)
+            cost += p.get("cost") or 0
+    print(f"steps={steps} tools={tools} tokens in={tok['input']} out={tok['output']} "
+          f"reasoning={tok['reasoning']} cache_read={tok['cache_read']} cost=${cost:.4f}")
+
+elif mode == "log":
+    n = int(sys.argv[3]) if len(sys.argv) > 3 else 20
+    lines = []
+    for e in ev:
+        p = part(e)
+        t = e.get("type")
+        if t == "tool_use":
+            st = p.get("state") or {}
+            inp = json.dumps(st.get("input", {}), ensure_ascii=False)[:160]
+            lines.append(f"[tool {p.get('tool')} {st.get('status')}] {inp}")
+        elif t == "text" and p.get("text"):
+            lines.append("[text] " + p["text"].replace("\n", " ")[:240])
+        elif t == "error":
+            lines.append("[error] " + json.dumps(e.get("error"), ensure_ascii=False)[:300])
+    print("\n".join(lines[-n:]))
+PY
+}
+
+# Prefix that puts a command in its own process group, so `stop` can kill the whole tree.
+# setsid is not on stock macOS; perl is.
+if command -v setsid >/dev/null 2>&1; then
+  DETACH=(setsid nohup)
+elif command -v perl >/dev/null 2>&1; then
+  DETACH=(nohup perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV or die "exec: $!"')
+else
+  DETACH=(nohup)
+fi
+
+# Launch one round detached from this shell; stdin of this process is the prompt.
+launch() {
+  local run="$1" rd="$2"; shift 2
+  mkdir -p "$rd"
+  cat > "$rd/prompt.md"
+  [ -s "$rd/prompt.md" ] || die "empty prompt on stdin"
+  local cwd; cwd="$(cat "$HOME_DIR/$run/cwd")"
+  (
+    cd "$cwd"
+    "${DETACH[@]}" bash -c '
+      rd="$1"; shift
+      "$@" < "$rd/prompt.md" > "$rd/events.jsonl" 2> "$rd/stderr.log"
+      echo $? > "$rd/exit"
+    ' _ "$rd" "$@" >/dev/null 2>&1 &
+    echo $! > "$rd/pid"
+  )
+  date +%s > "$rd/started"
+}
+
+# Sets the global array `flags` (no mapfile: macOS ships bash 3.2).
+run_flags() {
+  local run="$1" m v
+  m="$(cat "$HOME_DIR/$run/model")"; v="$(cat "$HOME_DIR/$run/variant")"
+  if [ -n "$v" ]; then m="$m#$v"; fi
+  flags=(--format json --model "$m" --agent "$(cat "$HOME_DIR/$run/agent")")
+}
+
+# Run with a time limit where `timeout` exists (not on stock macOS).
+limit() { local s="$1"; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi; }
+
+state_of() {
+  local rd="$1"
+  if [ -f "$rd/exit" ]; then echo done
+  elif kill -0 "$(cat "$rd/pid" 2>/dev/null || echo 0)" 2>/dev/null; then echo running
+  else echo died
+  fi
+}
+
+print_status() {
+  local run="$1" rd; rd="$(round_dir "$run")"
+  local now started st; now=$(date +%s); started=$(cat "$rd/started" 2>/dev/null || echo "$now")
+  st="$(state_of "$rd")"
+  echo "run: $run"
+  echo "round: $(cat "$HOME_DIR/$run/round")"
+  echo "session: $(session_id "$run")"
+  echo "model: $(cat "$HOME_DIR/$run/model")$( v=$(cat "$HOME_DIR/$run/variant"); [ -n "$v" ] && echo "#$v")  agent: $(cat "$HOME_DIR/$run/agent")"
+  echo "cwd: $(cat "$HOME_DIR/$run/cwd")"
+  echo "elapsed: $((now - started))s"
+  echo "usage: $(parse usage "$rd/events.jsonl")"
+  case "$st" in
+    done)
+      echo "state: done"
+      echo "exit: $(cat "$rd/exit")"
+      local errs; errs="$(parse errors "$rd/events.jsonl")"
+      if [ -n "$errs" ]; then echo "errors:"; echo "$errs" | tail -5 | sed 's/^/  /'; fi
+      parse final "$rd/events.jsonl" > "$rd/last.md"
+      echo "--- final answer ($rd/last.md) ---"
+      if [ -s "$rd/last.md" ]; then cat "$rd/last.md"
+      else echo "(none; see $rd/stderr.log)"; tail -5 "$rd/stderr.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+      fi
+      ;;
+    running) echo "state: running" ;;
+    died) echo "state: died (no exit code; see $rd/stderr.log)" ;;
+  esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  start)
+    cwd="$PWD" agent="build" name="task" model="$MODEL" variant="$VARIANT"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cd) cwd="$2"; shift 2 ;;
+        --agent) agent="$2"; shift 2 ;;
+        --model) model="$2"; shift 2 ;;
+        --variant) variant="$2"; shift 2 ;;
+        --name) name="$2"; shift 2 ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    [ -d "$cwd" ] || die "no such directory $cwd"
+    run="$(date +%Y%m%d-%H%M%S)-$(printf %s "$name" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-30)-$$"
+    mkdir -p "$HOME_DIR/$run"
+    (cd "$cwd" && pwd) > "$HOME_DIR/$run/cwd"
+    echo "$agent" > "$HOME_DIR/$run/agent"
+    echo "$model" > "$HOME_DIR/$run/model"
+    echo "$variant" > "$HOME_DIR/$run/variant"
+    echo "$name" > "$HOME_DIR/$run/name"
+    echo 1 > "$HOME_DIR/$run/round"
+    run_flags "$run"
+    extra=(--title "claude: $name")
+    [ "$ARCHIVED" = "1" ] && extra+=(--archived)
+    launch "$run" "$HOME_DIR/$run/round-1" "$OPENCODE" run "${flags[@]}" "${extra[@]}"
+    echo "$run"
+    ;;
+  resume)
+    run="${1:-}"; need_run "$run"
+    rd="$(round_dir "$run")"
+    [ -f "$rd/exit" ] || die "round still running; wait for it first"
+    sid="$(session_id "$run")"; [ -n "$sid" ] || die "no OpenCode session id recorded for $run"
+    n=$(( $(cat "$HOME_DIR/$run/round") + 1 )); echo "$n" > "$HOME_DIR/$run/round"
+    run_flags "$run"
+    launch "$run" "$HOME_DIR/$run/round-$n" "$OPENCODE" run "${flags[@]}" --session "$sid"
+    echo "$run round $n"
+    ;;
+  wait)
+    run="${1:-}"; need_run "$run"; shift
+    timeout=540
+    [ "${1:-}" = "--timeout" ] && timeout="$2"
+    rd="$(round_dir "$run")"
+    end=$(( $(date +%s) + timeout ))
+    while [ ! -f "$rd/exit" ] && [ "$(date +%s)" -lt "$end" ]; do
+      kill -0 "$(cat "$rd/pid" 2>/dev/null || echo 0)" 2>/dev/null || break
+      sleep 3
+    done
+    print_status "$run"
+    ;;
+  result)
+    run="${1:-}"; need_run "$run"; rd="$(round_dir "$run")"
+    [ "$(state_of "$rd")" = "done" ] || die "round is $(state_of "$rd"), not done"
+    parse final "$rd/events.jsonl"
+    ;;
+  status) run="${1:-}"; need_run "$run"; print_status "$run" ;;
+  log)
+    run="${1:-}"; need_run "$run"; n="${2:-20}"
+    parse log "$(round_dir "$run")/events.jsonl" "$n"
+    ;;
+  list)
+    [ -d "$HOME_DIR" ] || exit 0
+    for d in $(ls -1t "$HOME_DIR" | head -n "${1:-15}"); do
+      [ -f "$HOME_DIR/$d/round" ] || continue
+      printf '%-60s round %s  %s\n' "$d" "$(cat "$HOME_DIR/$d/round")" "$(state_of "$(round_dir "$d")")"
+    done
+    ;;
+  stop)
+    run="${1:-}"; need_run "$run"; rd="$(round_dir "$run")"
+    sid="$(session_id "$run")"
+    # The session runs inside the OpenCode background service: interrupt it there too.
+    if [ -n "$sid" ]; then
+      if ! out="$(cd "$(cat "$HOME_DIR/$run/cwd")" && limit 20 "$OPENCODE" api post "/api/session/$sid/interrupt" 2>&1)"; then
+        echo "WARNING: could not interrupt OpenCode session $sid; it may still be running in the service:" >&2
+        echo "$out" | tail -3 >&2
+      fi
+    fi
+    pid="$(cat "$rd/pid")"; kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    [ -f "$rd/exit" ] || echo 143 > "$rd/exit"; echo "stopped $run"
+    ;;
+  *) sed -n '2,22p' "$0"; exit 2 ;;
+esac
